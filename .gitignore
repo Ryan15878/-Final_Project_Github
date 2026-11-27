@@ -1,0 +1,6 @@
+.venv/
+.deps/
+__pycache__/
+instance/
+.env
+credentials*.json

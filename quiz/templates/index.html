@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>課堂搶答</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script defer src="{{ url_for('static', filename='app.js') }}"></script>
+</head>
+<body>
+<header><span>課堂搶答</span><button id="logout" hidden>登出</button></header>
+<main>
+  <p id="notice" role="status" hidden></p>
+  <section id="login" class="panel" hidden>
+    <h1>加入課堂搶答</h1>
+    <div class="grid">
+      <form id="teacher-login">
+        <h2>老師</h2>
+        <label>老師密碼<input name="password" type="password" required></label>
+        <button>登入</button>
+      </form>
+      <form id="student-login">
+        <h2>學生</h2>
+        <label>六位數活動代碼<input name="code" required pattern="[0-9]{6}" inputmode="numeric" autocomplete="off"></label>
+        <button>查詢組別</button>
+      </form>
+      <form id="join" hidden>
+        <label>組別<select name="team" required></select></label>
+        <label>暱稱<input name="nickname" maxlength="20" required></label>
+        <button>加入活動</button>
+      </form>
+    </div>
+  </section>
+  <div id="dashboard" hidden>
+    <section class="panel">
+      <span id="phase"></span>
+      <h1 id="title"></h1>
+      <p id="summary"></p>
+      <div id="controls" class="actions">
+        <button id="create" hidden>建立活動</button>
+        <button id="start" hidden>開始搶答</button>
+        <button id="end" hidden>結束搶答</button>
+        <button id="export" hidden>寫回學習單</button>
+        <button id="csv" hidden>下載 CSV</button>
+      </div>
+    </section>
+    <div id="teacher-tools" class="grid" hidden>
+      <section id="import-panel" class="panel">
+        <h2>匯入學習單</h2>
+        <form id="source">
+          <label>Google Sheets 網址或 ID<input name="source" required></label>
+          <button>讀取工作表</button>
+        </form>
+        <form id="import" hidden>
+          <label>工作表<select name="worksheet" required></select></label>
+          <button>匯入題目</button>
+        </form>
+      </section>
+      <section class="panel">
+        <h2>學生組別</h2>
+        <form id="team">
+          <label>組名<input name="name" maxlength="20" required></label>
+          <button>新增組別</button>
+        </form>
+        <ul id="teams"></ul>
+      </section>
+    </div>
+    <form id="switch-team" class="panel" hidden>
+      <label>更換組別<select name="team" required></select></label>
+      <button>換組</button>
+    </form>
+    <section id="activity" class="panel" hidden>
+      <h2 id="activity-heading"></h2>
+      <div id="questions"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
