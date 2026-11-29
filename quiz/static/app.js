@@ -4,13 +4,21 @@ let snapshot = {};
 let rendered = "";
 let revision = 0;
 const receipts = new Map();
+const tabIdKey = "quiz-tab-id";
+let tabId = sessionStorage.getItem(tabIdKey);
+if (!tabId) {
+  tabId = crypto.randomUUID().replaceAll("-", "");
+  sessionStorage.setItem(tabIdKey, tabId);
+}
 
 async function api(path, data) {
-  const response = await fetch("/api/" + path, data === undefined ? {} : {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
+  const options = { headers: { "X-Tab-Id": tabId } };
+  if (data !== undefined) {
+    options.method = "POST";
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(data);
+  }
+  const response = await fetch("/api/" + path, options);
   const body = await response.json();
   if (!response.ok) throw new Error(body.error);
   return body;
@@ -62,12 +70,14 @@ function drawQuestions(state) {
     Array.from(items.querySelectorAll("input[data-fill]"), (input) => [input.dataset.fill, input.value])
   );
   items.replaceChildren();
-  for (const {number, labels} of state.questions) {
+  for (const {number, labels, type, fillCount} of state.questions) {
     const article = document.createElement("article");
     article.append(element("h3", "第 " + number + " 題"));
     const winner = (state.results || state.submissions || []).find((entry) => entry.number === number);
+    if (teacher) article.append(element("p", type + " · " + fillCount + " 個填空"));
     if (winner) {
-      article.append(element("p", winner.team ? winner.team + "　" + winner.answer : "無優勝組"));
+      const detail = winner.team ? winner.team + (teacher && winner.nickname ? " · " + winner.nickname : "") + "　" + winner.answer : "無優勝組";
+      article.append(element("p", detail));
     } else if (teacher) {
       if (state.activity.phase === "live") article.append(element("p", "尚無組別提交"));
     } else if (state.activity.phase === "live") {
@@ -228,7 +238,7 @@ onSubmit("source", async ({ source }) => {
 });
 onSubmit("import", async ({ worksheet }) => {
   const result = await api("import", { activity: snapshot.activity.id, source: selectedSource, worksheet: Number(worksheet) });
-  message("已匯入 " + result.count + " 題。" + (result.gaps.length ? " 缺少題號 " + result.gaps.join("、") : ""));
+  message("已匯入 " + result.count + " 題。之後寫回答案需要服務帳戶有編輯權限。" + (result.gaps.length ? " 缺少題號 " + result.gaps.join("、") : ""));
 });
 for (const [id, phase] of [["start", "live"], ["end", "ended"]]) {
   byId(id).onclick = (event) => {
@@ -252,16 +262,10 @@ byId("export").onclick = (event) => {
   });
 };
 byId("csv").onclick = () => {
-  window.location.assign("/api/results.csv?activity=" + snapshot.activity.id);
+  window.location.assign("/api/results.csv?activity=" + snapshot.activity.id + "&tab=" + tabId);
 };
 
-async function poll() {
-  try {
-    await refresh();
-  } catch {
-    message("無法連線，正在重試。", true);
-  } finally {
-    setTimeout(poll, 850);
-  }
-}
-poll();
+refresh().catch(() => message("無法連線，正在重試。", true));
+const updates = new EventSource("/api/events?tab=" + encodeURIComponent(tabId));
+updates.addEventListener("update", () => refresh().catch(() => {}));
+updates.onerror = () => message("即時連線中斷，瀏覽器正在重試。", true);

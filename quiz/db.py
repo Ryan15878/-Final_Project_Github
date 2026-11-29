@@ -42,8 +42,8 @@ def activity_code(connection):
             return code
 
 
-def migrate(path):
-    with database(path, write=True) as connection:
+def migrate(path, *, uri=False):
+    with database(path, write=True, uri=uri) as connection:
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(activity)")}
         if "code" not in columns:
             connection.execute("ALTER TABLE activity ADD COLUMN code TEXT")
@@ -64,10 +64,12 @@ def migrate(path):
                 FOREIGN KEY(activity, team) REFERENCES activity_team(activity, team)
             )
         """)
-        for table, column in (("question", "fills"), ("submission", "answers")):
+        for table, column in (("question", "fills"), ("submission", "answers"),
+                              ("submission", "nickname"), ("activity", "started")):
             names = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
             if column not in names:
-                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                definition = "INTEGER NOT NULL DEFAULT 0" if column == "started" else "TEXT"
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         connection.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS first_submission
             ON submission(activity, number) WHERE answers IS NOT NULL
@@ -79,8 +81,8 @@ def migrate(path):
 
 
 @contextmanager
-def database(path, *, write=False):
-    connection = sqlite3.connect(path, timeout=10)
+def database(path, *, write=False, uri=False):
+    connection = sqlite3.connect(path, timeout=10, uri=uri)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys = ON")

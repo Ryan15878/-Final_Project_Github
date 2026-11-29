@@ -8,14 +8,15 @@ import re
 import secrets
 import sqlite3
 import time
+import threading
 from contextlib import closing
 from functools import wraps
 from pathlib import Path
 
-from flask import Flask, Response, abort, jsonify, render_template, request, session
+from flask import Flask, Response, abort, jsonify, render_template, request, stream_with_context
 
 from .db import SCHEMA, activity_code, database, migrate
-from .sheets import GoogleSheets, SheetsError, parse_notes, spreadsheet_id, value_at
+from .sheets import GoogleSheets, SheetsError, parse_notes, spreadsheet_id
 
 
 def create_app(config=None, sheets=None):
@@ -23,19 +24,46 @@ def create_app(config=None, sheets=None):
     app.config.update(
         SECRET_KEY=os.environ.get("QUIZ_SECRET_KEY"),
         TEACHER_PASSWORD=os.environ.get("QUIZ_TEACHER_PASSWORD"),
-        DATABASE=Path(app.instance_path) / "quiz.sqlite3",
+        DATABASE=":memory:",
         SESSION_COOKIE_SAMESITE="Strict",
         MAX_CONTENT_LENGTH=65536,
     )
     app.config.update(config or {})
     if not app.secret_key or not app.config["TEACHER_PASSWORD"]:
         raise RuntimeError("請設定 QUIZ_SECRET_KEY 與 QUIZ_TEACHER_PASSWORD。")
-    path = Path(app.config["DATABASE"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as connection:
+    path = app.config["DATABASE"]
+    memory_uri = path == ":memory:"
+    if memory_uri:
+        path = f"file:quiz-{secrets.token_hex(12)}?mode=memory&cache=shared"
+        keeper = sqlite3.connect(path, uri=True)
+    else:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        keeper = None
+    with closing(sqlite3.connect(path, uri=memory_uri)) as connection:
         connection.executescript(SCHEMA)
-    migrate(path)
+    migrate(path, uri=memory_uri)
+    app.extensions["quiz_db_keeper"] = keeper
     sheets = sheets if sheets is not None else GoogleSheets()
+    tab_sessions = {}
+    event_condition = threading.Condition()
+    public_revision = 0
+    teacher_revision = 0
+
+    def publish_update(*, teacher_only=False):
+        nonlocal public_revision, teacher_revision
+        with event_condition:
+            if teacher_only:
+                teacher_revision += 1
+            else:
+                public_revision += 1
+            event_condition.notify_all()
+
+    def tab_identity():
+        tab_id = request.headers.get("X-Tab-Id", "") or request.args.get("tab", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", tab_id):
+            abort(400, "瀏覽器分頁識別無效，請重新整理頁面。")
+        return tab_sessions.setdefault(tab_id, {})
 
     def payload():
         data = request.get_json(silent=True)
@@ -50,7 +78,7 @@ def create_app(config=None, sheets=None):
     def teacher_only(view):
         @wraps(view)
         def wrapped(*args, **kwargs):
-            if session.get("role") != "teacher":
+            if tab_identity().get("role") != "teacher":
                 abort(403, "此操作僅限老師。")
             payload()
             return view(*args, **kwargs)
@@ -67,7 +95,7 @@ def create_app(config=None, sheets=None):
 
     def results(connection, activity):
         return [dict(row) for row in connection.execute("""
-            SELECT q.number, q.row_index, q.column_index, q.marker, q.fills, t.name AS team, s.answer, s.answers
+            SELECT q.number, q.row_index, q.column_index, q.marker, q.fills, t.name AS team, s.answer, s.answers, s.nickname
             FROM question AS q
             LEFT JOIN submission AS s ON s.id = (
                 SELECT min(id) FROM submission WHERE activity = q.activity AND number = q.number
@@ -81,6 +109,11 @@ def create_app(config=None, sheets=None):
             return json.loads(row["fills"])
         return [{"row": row["row_index"], "column": row["column_index"],
                  "original": row["marker"], "label": "", "append": False}]
+
+    def question_summary(row):
+        labels = [fill["label"] for fill in fill_list(row)]
+        return {"number": row["number"], "labels": labels,
+                "type": "題組" if any(labels) else "單題", "fillCount": len(labels)}
 
     def display_result(row):
         return {key: row[key] for key in ("number", "team", "answer")}
@@ -105,6 +138,25 @@ def create_app(config=None, sheets=None):
     def home():
         return render_template("index.html")
 
+    @app.get("/api/events")
+    def events():
+        identity = tab_identity()
+
+        def visible_revision():
+            return public_revision, teacher_revision if identity.get("role") == "teacher" else None
+
+        @stream_with_context
+        def stream():
+            revision = None
+            while True:
+                with event_condition:
+                    event_condition.wait_for(lambda: visible_revision() != revision, timeout=5)
+                    revision = visible_revision()
+                yield "event: update\ndata: changed\n\n"
+
+        return Response(stream(), mimetype="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     @app.post("/api/login")
     def login():
         data = payload()
@@ -118,15 +170,15 @@ def create_app(config=None, sheets=None):
             identity = {"role": "teacher"}
         else:
             abort(400, "請使用活動代碼加入。")
-        session.clear()
-        session.update(identity)
+        tab_identity().clear()
+        tab_identity().update(identity)
         return jsonify(ok=True)
 
     @app.post("/api/activities")
     @teacher_only
     def create_activity():
         data = payload()
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             current = latest(connection)
             if data.get("activity") != (current["id"] if current else None):
                 abort(409, "目前活動已變更，請重新確認。")
@@ -139,6 +191,7 @@ def create_app(config=None, sheets=None):
                 INSERT INTO activity(spreadsheet, worksheet, title, phase, code)
                 VALUES ('', 0, '', 'waiting', ?)
             """, (code,))
+        publish_update()
         return jsonify(code=code)
 
     def joinable(connection, data):
@@ -153,7 +206,7 @@ def create_app(config=None, sheets=None):
 
     @app.post("/api/join-options")
     def join_options():
-        with database(path) as connection:
+        with database(path, uri=memory_uri) as connection:
             current = joinable(connection, payload())
             teams = connection.execute("""
                 SELECT t.id, t.name FROM activity_team AS a JOIN team AS t ON t.id=a.team
@@ -167,13 +220,13 @@ def create_app(config=None, sheets=None):
         name = field(data, "nickname")
         if not 1 <= len(name) <= 20 or type(data.get("team")) is not int:
             abort(400, "請選擇組別並輸入 1 至 20 字的暱稱。")
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             current = joinable(connection, data)
             team = data["team"]
             if not connection.execute("SELECT 1 FROM activity_team WHERE activity=? AND team=?",
                                       (current["id"], team)).fetchone():
                 abort(400, "請選擇此活動的既有組別。")
-            token = session.get("participant") or secrets.token_urlsafe(24)
+            token = tab_identity().get("participant") or secrets.token_urlsafe(24)
             existing = connection.execute("SELECT * FROM member WHERE id=?", (token,)).fetchone()
             member = token if not existing or existing["activity"] == current["id"] else secrets.token_urlsafe(24)
             if existing and existing["activity"] == current["id"] and current["phase"] == "live":
@@ -184,20 +237,22 @@ def create_app(config=None, sheets=None):
                 INSERT INTO member VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET team=excluded.team, nickname=excluded.nickname, seen=excluded.seen
             """, (member, current["id"], team, name, time.time()))
-        session.clear()
-        session.update(role="student", participant=member, activity=current["id"])
+        publish_update()
+        tab_identity().clear()
+        tab_identity().update(role="student", participant=member, activity=current["id"])
         return jsonify(ok=True)
 
     @app.post("/api/logout")
     def logout():
         payload()
-        token = session.get("participant")
+        token = tab_identity().get("participant")
         if token:
-            with database(path, write=True) as connection:
+            with database(path, write=True, uri=memory_uri) as connection:
                 connection.execute("UPDATE member SET seen=NULL WHERE id=?", (token,))
-        session.clear()
+            publish_update()
+        tab_identity().clear()
         if token:
-            session["participant"] = token
+            tab_identity()["participant"] = token
         return jsonify(ok=True)
 
     @app.post("/api/teams")
@@ -207,8 +262,15 @@ def create_app(config=None, sheets=None):
         name = field(data, "name")
         if not 1 <= len(name) <= 20:
             abort(400, "請輸入 1 至 20 字的組名。")
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             current = require_activity(connection, data, "waiting")
+            count = connection.execute("SELECT count(*) FROM activity_team WHERE activity=?",
+                                       (current["id"],)).fetchone()[0]
+            existing = connection.execute("""SELECT 1 FROM activity_team AS a JOIN team AS t ON t.id=a.team
+                                             WHERE a.activity=? AND t.name=? COLLATE NOCASE""",
+                                          (current["id"], name)).fetchone()
+            if count >= 20 and not existing:
+                abort(409, "每場活動最多設定 20 組。")
             team = connection.execute("SELECT id FROM team WHERE name=? COLLATE NOCASE", (name,)).fetchone()
             if team is None:
                 team_id = connection.execute("INSERT INTO team(name, code) VALUES (?, ?)",
@@ -219,13 +281,26 @@ def create_app(config=None, sheets=None):
                                        (current["id"], team_id))
             if not added.rowcount:
                 abort(409, "此活動已使用該組名。")
+        publish_update()
         return jsonify(ok=True)
 
     @app.post("/api/worksheets")
     @teacher_only
     def worksheets():
-        source = spreadsheet_id(field(payload(), "source"))
-        return jsonify(worksheets=sheets.worksheets(source))
+        data = payload()
+        source_text = field(data, "source")
+        source = spreadsheet_id(source_text)
+        worksheets = sheets.worksheets(source)
+        gid_match = re.search(r"[?&#]gid=(\d+)", source_text)
+        gid = field(data, "gid") or (gid_match.group(1) if gid_match else "")
+        if gid:
+            selected = next((sheet for sheet in worksheets if str(sheet["sheetId"]) == gid), None)
+            if selected is None:
+                abort(404, "網址指定的工作表不存在，請檢查 gid。")
+            worksheets = [selected]
+        else:
+            worksheets = worksheets[:1]
+        return jsonify(worksheets=worksheets)
 
     @app.post("/api/import")
     @teacher_only
@@ -237,7 +312,7 @@ def create_app(config=None, sheets=None):
             abort(400, "請選擇工作表。")
         title, rows = sheets.read(source, worksheet)
         questions, gaps = parse_notes(rows)
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             current = require_activity(connection, data, "waiting")
             activity = current["id"]
             connection.execute("UPDATE activity SET spreadsheet=?, worksheet=?, title=? WHERE id=?",
@@ -248,6 +323,7 @@ def create_app(config=None, sheets=None):
                 [(activity, number, fills[0].row, fills[0].column, "",
                   json.dumps([asdict(fill) for fill in fills])) for number, fills in questions.items()],
             )
+        publish_update()
         return jsonify(count=len(questions), gaps=gaps)
 
     @app.post("/api/phase")
@@ -259,16 +335,23 @@ def create_app(config=None, sheets=None):
             abort(400, "無效的活動操作。")
         if target == "ended" and data.get("confirmed") is not True:
             abort(409, "請先確認結束活動。")
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             activity = require_activity(connection, data, "waiting" if target == "live" else "live")
             if target == "live" and not activity["spreadsheet"]:
                 abort(409, "請先匯入題目。")
-            connection.execute("UPDATE activity SET phase = ? WHERE id = ?", (target, activity["id"]))
+            if target == "live":
+                team_count = connection.execute("SELECT count(*) FROM activity_team WHERE activity=?",
+                                                (activity["id"],)).fetchone()[0]
+                if not 2 <= team_count <= 20:
+                    abort(409, "開始前請設定 2 至 20 個組別。")
+            connection.execute("UPDATE activity SET phase = ?, started = CASE WHEN ?='live' THEN 1 ELSE started END WHERE id = ?",
+                               (target, target, activity["id"]))
+        publish_update()
         return jsonify(ok=True)
 
     @app.post("/api/submit")
     def submit():
-        if session.get("role") != "student":
+        if tab_identity().get("role") != "student":
             abort(403, "請先加入學生組別。")
         data = payload()
         number, answers = data.get("number"), data.get("answers")
@@ -276,10 +359,10 @@ def create_app(config=None, sheets=None):
             abort(400, "請選擇題目並填寫答案。")
         if any(not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 1000 for answer in answers):
             abort(400, "每個答案都必須填寫 1 至 1000 字。")
-        with database(path, write=True) as connection:
+        with database(path, write=True, uri=memory_uri) as connection:
             activity = require_activity(connection, data, "live")
             member = connection.execute("SELECT * FROM member WHERE id=? AND activity=? AND seen IS NOT NULL",
-                                        (session.get("participant"), activity["id"])).fetchone()
+                                        (tab_identity().get("participant"), activity["id"])).fetchone()
             if not member:
                 abort(403, "請先加入這場活動。")
             question = connection.execute("SELECT * FROM question WHERE activity=? AND number=?",
@@ -294,26 +377,32 @@ def create_app(config=None, sheets=None):
                 return jsonify(accepted=False)
             display = "；".join(fill["label"] + answer for fill, answer in zip(fills, answers))
             connection.execute("""
-                INSERT INTO submission(activity, number, team, answer, answers) VALUES (?, ?, ?, ?, ?)
-            """, (activity["id"], number, member["team"], display, json.dumps(answers)))
+                INSERT INTO submission(activity, number, team, answer, answers, nickname) VALUES (?, ?, ?, ?, ?, ?)
+            """, (activity["id"], number, member["team"], display, json.dumps(answers), member["nickname"]))
+        publish_update(teacher_only=True)
         return jsonify(accepted=True)
 
     @app.get("/api/state")
     def state():
-        role = session.get("role")
+        role = tab_identity().get("role")
         snapshot = {"role": role}
         if not role:
             return jsonify(snapshot)
         teacher = role == "teacher"
-        with database(path, write=not teacher) as connection:
+        with database(path, write=not teacher, uri=memory_uri) as connection:
             if teacher:
                 activity = latest(connection)
             else:
                 member = connection.execute("SELECT * FROM member WHERE id=?",
-                                            (session.get("participant"),)).fetchone()
+                                            (tab_identity().get("participant"),)).fetchone()
                 if not member or member["seen"] is None:
                     return jsonify(role=None)
                 activity = connection.execute("SELECT * FROM activity WHERE id=?", (member["activity"],)).fetchone()
+                current_activity = latest(connection)
+                if (activity and current_activity and activity["id"] != current_activity["id"]
+                        and not activity["started"]):
+                    connection.execute("UPDATE member SET seen=NULL WHERE id=?", (member["id"],))
+                    return jsonify(role=None)
                 connection.execute("UPDATE member SET seen=? WHERE id=?", (time.time(), member["id"]))
                 snapshot["name"] = member["nickname"]
                 snapshot["team"] = member["team"]
@@ -332,11 +421,10 @@ def create_app(config=None, sheets=None):
             snapshot["teams"] = teams
             if teacher or activity["phase"] != "waiting":
                 current_results = results(connection, activity["id"])
-                snapshot["questions"] = [{"number": row["number"],
-                                          "labels": [fill["label"] for fill in fill_list(row)]}
-                                         for row in current_results]
+                snapshot["questions"] = [question_summary(row) for row in current_results]
                 if teacher:
-                    snapshot["submissions"] = [display_result(row) for row in current_results if row["team"]]
+                    snapshot["submissions"] = [{**display_result(row), "nickname": row["nickname"]}
+                                                for row in current_results if row["team"]]
                 if activity["phase"] == "ended":
                     snapshot["results"] = [display_result(row) for row in current_results]
             else:
@@ -348,23 +436,19 @@ def create_app(config=None, sheets=None):
     def export():
         if payload().get("confirmed") is not True:
             abort(409, "請先確認寫回。")
-        with database(path) as connection:
+        with database(path, uri=memory_uri) as connection:
             activity = require_activity(connection, payload(), "ended")
+            if not activity["started"]:
+                abort(409, "未開始搶答的活動不能寫回。")
             winners = [row for row in results(connection, activity["id"]) if row["answer"] is not None]
         if not winners:
             return jsonify(written=0, total=0)
-        _, rows = sheets.read(activity["spreadsheet"], activity["worksheet"])
         changes = []
         for winner in winners:
             answers = json.loads(winner["answers"]) if winner["answers"] else [winner["answer"]]
             for fill, answer in zip(fill_list(winner), answers):
                 row, column = fill["row"], fill["column"]
-                value = value_at(rows, row, column)
                 expected = str(fill["original"]) + answer if fill["append"] else answer
-                if value == expected:
-                    continue
-                if value != fill["original"]:
-                    raise SheetsError(f"第 {winner['number']} 題的填空格已變更，請檢查原表後重試。")
                 changes.append((row, column, expected))
         if changes:
             sheets.write(activity["spreadsheet"], activity["worksheet"], changes)
@@ -372,12 +456,13 @@ def create_app(config=None, sheets=None):
 
     @app.get("/api/results.csv")
     def download_csv():
-        if session.get("role") != "teacher":
+        if tab_identity().get("role") != "teacher":
             abort(403, "此操作僅限老師。")
-        with database(path) as connection:
+        with database(path, uri=memory_uri) as connection:
             activity = latest(connection)
             if (not activity or str(activity["id"]) != request.args.get("activity")
-                    or activity["phase"] != "ended" or not activity["spreadsheet"]):
+                    or activity["phase"] != "ended" or not activity["started"]
+                    or not activity["spreadsheet"]):
                 abort(409, "活動結束後才能下載結果。")
             rows = results(connection, activity["id"])
         output = io.StringIO(newline="")
