@@ -137,23 +137,25 @@ class QuizTests(unittest.TestCase):
 
         def submit(client, answer):
             barrier.wait(timeout=5)
-            return self.post(client, "submit", activity=activity, number=1, answers=[answer]).get_json()["accepted"]
+            return self.post(client, "submit", activity=activity, number=1, answers=[answer]).get_json()["submitted"]
 
         with ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(submit, self.a, "第一組答案")
             second = workers.submit(submit, self.b, "第二組答案")
-            self.assertCountEqual((first.result(), second.result()), (True, False))
-        for client, answer in ((self.a, "第一組答案"), (self.b, "第二組答案")):
+            self.assertEqual((first.result(), second.result()), (True, True))
+        for client in (self.a, self.b):
             state = self.state(client)
             self.assertNotIn("results", state)
             self.assertNotIn("submissions", state)
             self.assertNotIn("claims", state)
+            self.assertEqual(state["submitted"], [1])
             self.assertNotIn("第一組答案", str(state))
             self.assertNotIn("第二組答案", str(state))
-        self.assertEqual(self.post(self.a, "submit", activity=activity, number=1, answers=["重送"]).get_json(), {"accepted": False})
+        self.assertEqual(self.post(self.a, "submit", activity=activity, number=1, answers=["重送"]).get_json(), {"submitted": True})
         monitor = self.state(self.teacher)["submissions"]
         self.assertEqual(len(monitor), 1)
         self.assertIn(monitor[0]["nickname"], ("甲組", "乙組"))
+        self.assertIn(monitor[0]["answer"], ("第一組答案", "第二組答案"))
         self.assertEqual(self.phase("ended").status_code, 200)
         for client in (self.teacher, self.a, self.b):
             state = self.state(client)
@@ -353,14 +355,19 @@ class QuizTests(unittest.TestCase):
         self.assertEqual(self.get(self.teacher, url).status_code, 409)
         self.phase("live")
         before = self.state(self.b)
+        self.assertEqual(before["submitted"], [])
         self.assertEqual(self.post(self.a, "submit", activity=activity, number=1, answers=["缺一個"]).status_code, 400)
-        self.assertTrue(self.post(self.a, "submit", activity=activity, number=1, answers=['中文,"引號"\n第二行', "末"]).get_json()["accepted"])
+        self.assertEqual(self.state(self.a)["submitted"], [])
+        self.assertTrue(self.post(self.a, "submit", activity=activity, number=1, answers=['中文,"引號"\n第二行', "末"]).get_json()["submitted"])
         after_first_submit = self.state(self.b)
         self.assertEqual(after_first_submit["activity"], before["activity"])
         self.assertEqual(after_first_submit, before)
         self.assertNotIn('中文,"引號"', str(after_first_submit))
-        self.assertEqual(self.post(self.b, "submit", activity=activity, number=1, answers=["乙", "組"]).get_json(), {"accepted": False})
-        self.assertTrue(self.post(self.b, "submit", activity=activity, number=3, answers=["=1+1"]).get_json()["accepted"])
+        self.assertEqual(self.post(self.b, "submit", activity=activity, number=1, answers=["乙", "組"]).get_json(), {"submitted": True})
+        self.assertTrue(self.post(self.b, "submit", activity=activity, number=3, answers=["=1+1"]).get_json()["submitted"])
+        self.assertEqual(self.state(self.a)["submitted"], [1])
+        self.assertEqual(self.state(self.b)["submitted"], [1, 3])
+        self.assertNotIn("submitted", self.state(self.teacher))
         self.phase("ended")
         self.assertEqual(self.get(self.a, url).status_code, 403)
         response = self.get(self.teacher, url)

@@ -78,6 +78,20 @@ def migrate(path, *, uri=False):
             INSERT OR IGNORE INTO activity_team
             SELECT activity, team FROM submission
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS submission_receipt (
+                activity INTEGER NOT NULL,
+                team INTEGER NOT NULL,
+                number INTEGER NOT NULL,
+                PRIMARY KEY(activity, team, number),
+                FOREIGN KEY(activity, team) REFERENCES activity_team(activity, team),
+                FOREIGN KEY(activity, number) REFERENCES question(activity, number)
+            )
+        """)
+        connection.execute("""
+            INSERT OR IGNORE INTO submission_receipt(activity, team, number)
+            SELECT activity, team, number FROM submission
+        """)
 
 
 @contextmanager

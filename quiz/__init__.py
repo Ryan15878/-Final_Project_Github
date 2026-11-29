@@ -372,15 +372,21 @@ def create_app(config=None, sheets=None):
             fills = fill_list(question)
             if len(answers) != len(fills):
                 abort(400, "請填完所有子題。")
-            if connection.execute("SELECT 1 FROM submission WHERE activity=? AND number=?",
-                                  (activity["id"], number)).fetchone():
-                return jsonify(accepted=False)
-            display = "；".join(fill["label"] + answer for fill, answer in zip(fills, answers))
             connection.execute("""
-                INSERT INTO submission(activity, number, team, answer, answers, nickname) VALUES (?, ?, ?, ?, ?, ?)
-            """, (activity["id"], number, member["team"], display, json.dumps(answers), member["nickname"]))
-        publish_update(teacher_only=True)
-        return jsonify(accepted=True)
+                INSERT INTO submission_receipt(activity, team, number) VALUES (?, ?, ?)
+                ON CONFLICT(activity, team, number) DO NOTHING
+            """, (activity["id"], member["team"], number))
+            has_winner = connection.execute("SELECT 1 FROM submission WHERE activity=? AND number=?",
+                                            (activity["id"], number)).fetchone()
+            if not has_winner:
+                display = "；".join(fill["label"] + answer for fill, answer in zip(fills, answers))
+                connection.execute("""
+                    INSERT INTO submission(activity, number, team, answer, answers, nickname)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (activity["id"], number, member["team"], display, json.dumps(answers), member["nickname"]))
+        if not has_winner:
+            publish_update(teacher_only=True)
+        return jsonify(submitted=True)
 
     @app.get("/api/state")
     def state():
@@ -419,6 +425,10 @@ def create_app(config=None, sheets=None):
                         SELECT nickname FROM member WHERE activity=? AND team=? AND seen>=? ORDER BY nickname
                     """, (activity["id"], team["id"], time.time() - 30))]
             snapshot["teams"] = teams
+            if not teacher and activity["phase"] == "live":
+                snapshot["submitted"] = [row["number"] for row in connection.execute("""
+                    SELECT number FROM submission_receipt WHERE activity=? AND team=? ORDER BY number
+                """, (activity["id"], member["team"]))]
             if teacher or activity["phase"] != "waiting":
                 current_results = results(connection, activity["id"])
                 snapshot["questions"] = [question_summary(row) for row in current_results]

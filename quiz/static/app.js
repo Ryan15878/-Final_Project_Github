@@ -3,7 +3,6 @@ const phases = { waiting: "待開始", live: "搶答中", ended: "已結束" };
 let snapshot = {};
 let rendered = "";
 let revision = 0;
-const receipts = new Map();
 const tabIdKey = "quiz-tab-id";
 let tabId = sessionStorage.getItem(tabIdKey);
 if (!tabId) {
@@ -81,10 +80,9 @@ function drawQuestions(state) {
     } else if (teacher) {
       if (state.activity.phase === "live") article.append(element("p", "尚無組別提交"));
     } else if (state.activity.phase === "live") {
-      const key = state.activity.id + ":" + number;
-      if (receipts.has(key)) {
-        article.append(element("p", receipts.get(key) ? "搶答成功" : "本次未搶答成功"));
-      } else {
+      const submitted = state.submitted.includes(number);
+      article.append(element("p", submitted ? "已提交" : "未作答"));
+      if (!submitted) {
         const form = document.createElement("form");
         const inputs = labels.map((caption, index) => {
           const label = element("label", caption || "第 " + number + " 題答案");
@@ -101,11 +99,9 @@ function drawQuestions(state) {
         form.append(button);
         form.addEventListener("submit", (event) => {
           event.preventDefault();
-          mutate(button, async () => {
-            const result = await api("submit", {activity: state.activity.id, number, answers: inputs.map(input => input.value)});
-            receipts.set(key, result.accepted);
-            rendered = "";
-          });
+          mutate(button, () => api("submit", {
+            activity: state.activity.id, number, answers: inputs.map(input => input.value),
+          }));
         });
         article.append(form);
       }
@@ -250,7 +246,6 @@ byId("logout").onclick = (event) => mutate(event.currentTarget, async () => {
   await api("logout", {});
   byId("questions").replaceChildren();
   byId("teams").replaceChildren();
-  receipts.clear();
   byId("join").hidden = true;
   byId("import").hidden = true;
 });
